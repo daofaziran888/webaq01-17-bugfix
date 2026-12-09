@@ -253,3 +253,27 @@ h2 {
 }
 .status-legend { display: flex; flex-wrap: wrap; gap: 12px; margin: 0 0 10px; font-size: 12px; color: var(--muted); }
 .legend-item { background: #eef2f7; border-radius: 999px; padding: 2px 10px; }
+
+/* 异常台账恢复：表格行内的原登记标记与补办入口 */
+.recovery-tag {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 11px;
+  line-height: 1.5;
+  border-radius: 999px;
+  padding: 1px 8px;
+  vertical-align: middle;
+  background: #fdeecd;
+  color: #8a5a00;
+  border: 1px solid #e3c98f;
+  white-space: nowrap;
+}
+.recovery-tag[data-recovery-state='evidence-hold'] { background: #fbe9e7; color: #b42318; border-color: #e0a39c; }
+.recovery-tag[data-recovery-state='partial'],
+.recovery-tag[data-recovery-state='todo'] { background: #e8f0fe; color: #1f4fb0; border-color: #b6cbf5; }
+.recovery-tag[data-recovery-state='completed'],
+.recovery-tag[data-recovery-state='relation-confirmed'] { background: #e9f6ee; color: #166534; border-color: #9cc7ab; }
+.recovery-entry { color: #b7791f; font-weight: 700; }
+.link:disabled { color: #9aa4b2; cursor: not-allowed; text-decoration: none; }
+.link:disabled:hover { color: #9aa4b2; }
+

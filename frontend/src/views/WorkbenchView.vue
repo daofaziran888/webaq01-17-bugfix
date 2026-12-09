@@ -24,6 +24,13 @@
       </div>
     </header>
 
+    <!-- 异常台账恢复面板：仅在检测到保存中断时才动态加载其页面资源 -->
+    <RecoveryPanel
+      v-if="recoveryStatus.active"
+      :module-key="meta.key"
+      @changed="handleRecoveryChanged"
+    />
+
     <div class="stat-row">
       <article v-for="item in stats" :key="item.label" class="stat-card">
         <span class="stat-label">{{ item.label }}</span>
@@ -76,9 +83,23 @@
         </tr>
       </thead>
       <tbody>
-        <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
+        <tr
+          v-for="row in rows"
+          :key="String(row.id)"
+          :data-testid="`row-${row.id}`"
+          :data-status="String(row.status)"
+          :data-recovery-state="String(row.recoveryState ?? '')"
+          :data-original-code="String(row.recoveryOriginalCode ?? row['登记编号'] ?? '')"
+        >
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
-          <td>{{ row.status }}</td>
+          <td>
+            {{ row.status }}
+            <span
+              v-if="row.recoveryState"
+              class="recovery-tag"
+              :data-recovery-state="String(row.recoveryState)"
+            >{{ recoveryTagText(row) }}</span>
+          </td>
           <td class="row-actions">
             <button
               v-for="action in meta.actions"
@@ -86,9 +107,20 @@
               class="link"
               type="button"
               :data-testid="`action-${row.id}-${action}`"
+              :disabled="isRowLocked(row)"
+              :title="isRowLocked(row) ? '异常留存仅可查：请先在台账恢复中心确认核查关系' : ''"
               @click="runActionWithSideEffect(action, row)"
             >
               {{ action }}
+            </button>
+            <button
+              v-if="needsSupplementEntry(row)"
+              class="link recovery-entry"
+              type="button"
+              :data-testid="`action-supplement-${row.id}`"
+              @click="openSupplement(row)"
+            >
+              补办核查
             </button>
           </td>
         </tr>
@@ -116,6 +148,15 @@
       </form>
     </div>
 
+    <SupplementCalModal
+      v-if="supplementTarget"
+      :row="supplementTarget"
+      :busy="supplementBusy"
+      :error="supplementError"
+      @submit="submitSupplement"
+      @cancel="supplementTarget = null"
+    />
+
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
       <span v-if="sideEffectNote" class="side-effect-note">{{ sideEffectNote }}</span>
@@ -125,7 +166,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, watch } from 'vue'
 
 import {
   createEntry,
@@ -135,7 +176,17 @@ import {
   runAction as applyAction,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
-import { allRows } from '@/data/local-store'
+import { allRows, subscribeLedgerChange } from '@/data/local-store'
+import {
+  getRecoveryStatus,
+  isRecoveryRowLocked,
+  submitCalibrationSupplement,
+  type RecoveryStatus,
+} from '@/recovery/recovery-service'
+
+// 仅在异常台账存在时才会请求的恢复页面资源（健康完整台账不加载）。
+const RecoveryPanel = defineAsyncComponent(() => import('@/recovery/RecoveryPanel.vue'))
+const SupplementCalModal = defineAsyncComponent(() => import('@/recovery/SupplementCalModal.vue'))
 
 // 跨模块消费者
 import { getWaterRecordsForStation, getAirRecordsForStation, getNoiseRecordsForStation, getPatrolPathsForStation, getAlertSummaryForStation, getDevicesForStation } from '@/domain/station'
@@ -166,6 +217,84 @@ const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
 const showCrossPanel = ref(false)
+
+// 异常台账恢复状态（同步读取恢复台账；无异常时 active=false，恢复组件不会加载）。
+const recoveryStatus = ref<RecoveryStatus>(getRecoveryStatus())
+const supplementTarget = ref<EntryRow | null>(null)
+const supplementBusy = ref(false)
+const supplementError = ref('')
+
+function refreshRecoveryStatus() {
+  recoveryStatus.value = getRecoveryStatus()
+}
+
+function handleRecoveryChanged() {
+  refreshRecoveryStatus()
+  void reload()
+}
+
+function isRowLocked(row: EntryRow): boolean {
+  return isRecoveryRowLocked(row)
+}
+
+function recoveryTagText(row: EntryRow): string {
+  const state = String(row.recoveryState ?? '')
+  const labels: Record<string, string> = {
+    salvaged: '恢复原登记',
+    partial: '中断残缺·待补录',
+    todo: '恢复同步待办',
+    active: '异常恢复',
+    'evidence-hold': '仅可查·已锁定',
+    'relation-confirmed': '关系已确认',
+    completed: '恢复补办办结',
+  }
+  return labels[state] ?? '异常恢复'
+}
+
+/** 标样核查页中来自中断恢复、尚未办结且需要补录真实结果的行，给出专门入口。 */
+function needsSupplementEntry(row: EntryRow): boolean {
+  if (props.moduleKey !== 'calibration') return false
+  if (String(row.status) === '已确认' || String(row.recoveryState) === 'completed') return false
+  if (isRecoveryRowLocked(row)) return false
+  if (row.recoveryState === 'partial' || row.recoveryState === 'todo') return true
+  return Boolean(row.recoveryIncident) &&
+    (!String(row['核查结果'] ?? '').trim() || String(row['核查结果']) === '未核查')
+}
+
+function openSupplement(row: EntryRow) {
+  supplementError.value = ''
+  supplementTarget.value = row
+}
+
+async function submitSupplement(values: { 标样浓度: string; 核查结果: string }) {
+  const target = supplementTarget.value
+  if (!target) return
+  supplementBusy.value = true
+  supplementError.value = ''
+  try {
+    const result = await submitCalibrationSupplement(
+      { id: Number(target.id), code: String(target.recoveryOriginalCode ?? target['登记编号'] ?? '') },
+      values,
+    )
+    if (!result.ok) {
+      supplementError.value = result.message
+      return
+    }
+    supplementTarget.value = null
+    sideEffectNote.value = result.message
+    await reload()
+    refreshRecoveryStatus()
+  } catch (error) {
+    supplementError.value = error instanceof Error ? error.message : '补办提交失败'
+  } finally {
+    supplementBusy.value = false
+  }
+}
+
+const unsubscribeLedger = subscribeLedgerChange(() => {
+  refreshRecoveryStatus()
+  void reload()
+})
 
 // 跨模块关联
 const hasCrossModules = computed(() => {
@@ -349,6 +478,7 @@ async function runActionWithSideEffect(action: string, row: EntryRow) {
     if (note) sideEffectNote.value = note
 
     await reload()
+    refreshRecoveryStatus()
     if (showCrossPanel.value) buildCrossPanelData()
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '操作失败'
@@ -450,5 +580,12 @@ watch(showCrossPanel, (val) => {
   if (val) buildCrossPanelData()
 })
 
-onMounted(reload)
+onMounted(() => {
+  refreshRecoveryStatus()
+  void reload()
+})
+
+onUnmounted(() => {
+  unsubscribeLedger()
+})
 </script>

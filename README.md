@@ -70,3 +70,38 @@ npm run build
 - 状态流转由 `local-service.ts` 统一落盘，模块级字段校验和动作规则在
   `frontend/src/domain/<模块>.ts`，共享页面不写业务判断。
 - 想回到初始数据：清掉浏览器里 `enviro-monitor-desk:entries` 这一项，或调用 `resetModule(模块)`。
+
+## 保存中断后的台账恢复
+
+主台账是 `enviro-monitor-desk:entries` 这一个 JSON 地图。若某次保存（典型场景：
+标样核查写入到报文末尾被截断）导致整段 JSON 无法解析，旧逻辑会用示例数据覆盖主键，
+使截断点之前已完整落盘的样品流转（如 `TRANS-RECOVER-51`）一并丢失、刷新后仍只剩样例。
+
+现在的恢复链路（`frontend/src/recovery/`）：
+
+1. `data/local-store.ts` 解析失败时不再覆盖主键，而是调用宽容抢救扫描器
+   （`recovery/salvage.ts`），按字符串感知方式取出各模块数组中完整的原登记行，
+   未闭合尾部作为残片保留。
+2. `recovery/recovery-store.ts` 把**原始损坏报文**原样存入
+   `enviro-monitor-desk:entries:recovery-evidence` 证据键（可回查实际保存的原流转），
+   以报文哈希生成确定性事件号并写 `...:recovery-journal`；愈合后的合法台账立即回写主键，
+   刷新后保持恢复结果。同一报文在两个标签页同时恢复也收敛到同一份台账。
+3. 恢复出的流转与核查按原编号（如 `TRANS-RECOVER-51` ↔ `CALI-RECOVER-51`、
+   样品 `SAMPLE-RECOVER-51`）互链并同步标样核查待办；编号全程保留，
+   并发办理由 Web Locks + localStorage 锁与“按原编号查重”保证不会再次编号。
+4. 残缺核查只物化为**草稿**，绝不凭异常留存生成已办结结果；接班人有两条入口：
+   - 「恢复流转并继续补办核查」：从原流转进入，在标样核查页用「补办核查」补录真实
+     浓度/结果后提交，再按真实结果触发报警（同一核查幂等只生成一条报警）；
+   - 「仅留存为可查依据」：原登记带 `evidence-hold` 标记保留在列表中可查，
+     通用办理动作在数据层与界面同时锁定；确认核查关系后才恢复办理资格。
+5. 恢复面板 `RecoveryPanel.vue`、补办弹窗 `SupplementCalModal.vue` 与独立页面
+   `/recovery`（`views/RecoveryView.vue`，侧边栏「台账恢复」）都是 Vite 懒加载 chunk；
+   打开健康完整台账时不会请求这些恢复专用页面资源。
+6. 浏览器验收挂钩：`window.__ENVIRO_RECOVERY__` 提供 `getStatus()`、
+   `unrecoveredTransferCodes()`、`resumeTransfer()`、`hold()`、`confirmRelation()`、
+   `submitSupplement()`、`getRawEvidence()`。
+
+验证：`cd frontend && npm test`（含 `src/__tests__/recovery.test.ts`）、
+`npm run build`；真实 Chromium 生产构建 E2E 与验收方接法模拟在
+`/workspace/verify/`（运行 `bash /workspace/verify/run_verification.sh`，
+详见 `/workspace/verify/README.md`）。
